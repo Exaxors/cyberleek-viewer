@@ -15,6 +15,9 @@ from __future__ import annotations
 import base64
 import random
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import Optional
 
 import httpx
@@ -228,7 +231,13 @@ class RpcClient:
         self.endpoints = list(endpoints or RPC_ENDPOINTS)
         self.timeout = timeout
         self.active: Optional[str] = None
-        self._http = httpx.Client(timeout=timeout)
+        # Short connect timeout: a dead endpoint is skipped after ~3 s instead of the full
+        # read timeout. Keep-alive connections are reused across refreshes and threads.
+        self._http = httpx.Client(
+            timeout=httpx.Timeout(timeout, connect=min(3.0, timeout)),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+        self._lock = threading.Lock()
 
     def close(self) -> None:
         self._http.close()
@@ -236,8 +245,11 @@ class RpcClient:
     def _pool(self) -> list[str]:
         eps = list(self.endpoints)
         random.shuffle(eps)
-        if self.active:
-            eps.insert(0, self.active)
+        active = self.active
+        if active:
+            if active in eps:
+                eps.remove(active)  # avoid retrying a failing endpoint twice
+            eps.insert(0, active)  # sticky: the last endpoint that worked goes first
         return eps
 
     def call(self, method: str, params: list) -> object:
@@ -250,7 +262,8 @@ class RpcClient:
                 data = r.json()
                 if "error" in data:
                     raise RpcError(str(data["error"].get("message", "rpc error")))
-                self.active = ep
+                with self._lock:
+                    self.active = ep
                 return data.get("result")
             except Exception as exc:  # noqa: BLE001
                 last = exc
@@ -291,6 +304,26 @@ class RpcClient:
             #o RPC devolve erro. apanhamos a excecao e assumimos 0.
             return 0
 
+    def get_token_balances(self, pubkeys: list[str]) -> list[int]:
+        """Raw token amounts for many SPL token accounts in as few requests as possible
+        (getMultipleAccounts, 100 per call). Missing accounts count as 0.
+        Only the 8-byte `amount` field (offset 64) is transferred."""
+        out: list[int] = []
+        for i in range(0, len(pubkeys), 100):
+            chunk = pubkeys[i : i + 100]
+            result = self.call(
+                "getMultipleAccounts",
+                [chunk, {"encoding": "base64", "dataSlice": {"offset": 64, "length": 8}}],
+            )
+            values = (result or {}).get("value") or [None] * len(chunk)  # type: ignore[union-attr]
+            for v in values:
+                try:
+                    raw = base64.b64decode(v["data"][0]) if v else b""
+                    out.append(struct.unpack_from("<Q", raw)[0] if len(raw) >= 8 else 0)
+                except Exception:
+                    out.append(0)
+        return out
+
     def get_json(self, url: str) -> object:
         r = self._http.get(url)
         r.raise_for_status()
@@ -307,6 +340,7 @@ class RpcClient:
 # ---------------------------------------------------------------- helpers
 
 
+@lru_cache(maxsize=1024)
 def vote_address(poll_id: bytes, choice_index: int) -> str:
     """Replicates se(pollId, idx) from the site:
     option PDA = findPDA(["option", pollId, [idx]], anchor)
@@ -375,74 +409,100 @@ def fetch_market(rpc: RpcClient, supply: Optional[float] = None) -> Optional[dic
     return None
 
 
+def _is_final(poll: dict) -> bool:
+    return bool(poll["is_finalized"]) and all(poll["is_finalized"]) and bool(poll.get("final_balances"))
+
+
+def fetch_tallies(rpc: RpcClient, polls: list[dict]) -> list[tuple[list[int], int]]:
+    """Per-choice balances + total for every poll, in the same order as `polls`.
+
+    Finalized polls use their on-chain final balances. All live vote addresses of all
+    polls are read together with getMultipleAccounts (one request instead of one per
+    choice). If that fails, the affected polls show 0."""
+    live: list[str] = []
+    for poll in polls:
+        if not _is_final(poll):
+            live.extend(vote_address(poll["poll_id"], i) for i in range(len(poll["choices"])))
+    try:
+        live_balances = rpc.get_token_balances(live) if live else []
+    except Exception:
+        live_balances = [0] * len(live)
+
+    tallies: list[tuple[list[int], int]] = []
+    pos = 0
+    for poll in polls:
+        n = len(poll["choices"])
+        if _is_final(poll):
+            balances = list(poll["final_balances"][:n])
+        else:
+            balances = live_balances[pos : pos + n]
+            pos += n
+        tallies.append((balances, sum(balances)))
+    return tallies
+
+
 def poll_tally(rpc: RpcClient, poll: dict) -> tuple[list[int], int]:
-    """Per-choice balances + total. Uses on-chain final balances when the poll
-    is fully finalized, otherwise reads live token-account balances."""
-    n = len(poll["choices"])
-    
-    # usar all() para garantir que TODAS as opções estão finalized
-    if all(poll["is_finalized"]) and poll.get("final_balances"):
-        balances = poll["final_balances"][:n]
-    else:
-        balances = []
-        for i in range(n):
-            try:
-                # tenta ir buscar o saldo em tempo real à rede Solana
-                bal = rpc.get_token_balance(vote_address(poll["poll_id"], i))
-                balances.append(bal)
-            except Exception:
-                # se der erro (ex: a conta de tokens da opção ainda não existe porque tem 0 votos), assume 0
-                balances.append(0)
-                
-    return balances, sum(balances)
+    """Per-choice balances + total for a single poll (see fetch_tallies)."""
+    return fetch_tallies(rpc, [poll])[0]
+
+
+def _decode_all(pairs: list[tuple[str, bytes]], decoder) -> list[dict]:
+    out: list[dict] = []
+    for pk, raw in pairs:
+        item = decoder(raw)
+        if item:
+            item["account"] = pk
+            out.append(item)
+    out.sort(key=lambda x: x["timestamp"], reverse=True)
+    return out
 
 
 def fetch_all(rpc: Optional[RpcClient] = None) -> dict:
-    """One call that grabs everything the site renders."""
+    """One call that grabs everything the site renders, including poll tallies.
+
+    All independent requests run in parallel, so a refresh takes about as long as the
+    slowest single request instead of the sum of all of them."""
     own = rpc is None
     rpc = rpc or RpcClient()
     try:
-        config_raw = rpc.get_account_info(CONFIG_PDA)
-        config = decode_config(config_raw) if config_raw else None
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="cyberleek") as pool:
+            f_config = pool.submit(rpc.get_account_info, CONFIG_PDA)
+            f_content = pool.submit(rpc.get_program_accounts, CONTENT_DISCRIMINATOR, CONTENT_DATA_SIZE)
+            f_polls = pool.submit(rpc.get_program_accounts, POLL_DISCRIMINATOR, POLL_DATA_SIZE)
+            f_ann = pool.submit(rpc.get_program_accounts, ANNOUNCEMENT_DISCRIMINATOR)
+            f_mint = pool.submit(rpc.get_mint_info)
+            f_market = pool.submit(fetch_market, rpc)  # off-chain; mcap fallback filled in below
 
-        content: list[dict] = []
-        for pk, raw in rpc.get_program_accounts(CONTENT_DISCRIMINATOR, CONTENT_DATA_SIZE):
-            item = decode_content(raw)
-            if item:
-                item["account"] = pk
-                content.append(item)
-        content.sort(key=lambda x: x["timestamp"], reverse=True)
+            polls = _decode_all(f_polls.result(), decode_poll)
+            # tallies need the polls, but can overlap with the remaining requests
+            f_tallies = pool.submit(fetch_tallies, rpc, polls)
 
-        polls: list[dict] = []
-        for pk, raw in rpc.get_program_accounts(POLL_DISCRIMINATOR, POLL_DATA_SIZE):
-            poll = decode_poll(raw)
-            if poll:
-                poll["account"] = pk
-                polls.append(poll)
-        polls.sort(key=lambda x: x["timestamp"], reverse=True)
+            config_raw = f_config.result()
+            config = decode_config(config_raw) if config_raw else None
+            content = _decode_all(f_content.result(), decode_content)
+            announcements = _decode_all(f_ann.result(), decode_announcement)
+            mint_info = f_mint.result()
+            tallies = f_tallies.result()
 
-        announcements: list[dict] = []
-        for pk, raw in rpc.get_program_accounts(ANNOUNCEMENT_DISCRIMINATOR):
-            ann = decode_announcement(raw)
-            if ann:
-                ann["account"] = pk
-                announcements.append(ann)
-        announcements.sort(key=lambda x: x["timestamp"], reverse=True)
-
-        mint_info = rpc.get_mint_info()
-
-        market = None
-        try:
-            supply = int((mint_info or {}).get("supply", 0)) / 10 ** int((mint_info or {}).get("decimals", DECIMALS))
-            market = fetch_market(rpc, supply or None)
-        except Exception:
-            market = None  # price service down must never break the on-chain refresh
+            try:
+                market = f_market.result()
+            except Exception:
+                market = None  # price service down must never break the on-chain refresh
+            if market and market.get("market_cap") is None and market.get("price_usd") is not None:
+                try:
+                    info = mint_info or {}
+                    supply = int(info.get("supply", 0)) / 10 ** int(info.get("decimals", DECIMALS))
+                    if supply:
+                        market["market_cap"] = market["price_usd"] * supply
+                except Exception:
+                    pass
 
         return {
             "rpc": rpc.active,
             "config": config,
             "content": content,
             "polls": polls,
+            "tallies": tallies,
             "announcements": announcements,
             "mint_info": mint_info,
             "market": market,
@@ -462,9 +522,7 @@ if __name__ == "__main__":
         
         # processar as votações (polls) para incluir as percentagens
         polls_output = []
-        for poll in data["polls"]:
-            # buscar os saldos de cada opção e o total de votos
-            balances, total = poll_tally(rpc, poll)
+        for poll, (balances, total) in zip(data["polls"], data["tallies"]):
             
             choices_data = []
             for idx, choice in enumerate(poll["choices"]):

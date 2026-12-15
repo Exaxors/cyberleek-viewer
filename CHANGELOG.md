@@ -3,6 +3,24 @@
 This is a fork of [ZeroHackz/cyberleek-viewer](https://github.com/ZeroHackz/cyberleek-viewer).
 Versions use the date format of the original (`YYYYMMDD`).
 
+## [20261215] - 2026-12-15
+
+### Changed
+- **Much faster refresh.** All RPC requests (config, leeks, polls, announcements, mint,
+  market price) now run in parallel instead of one after another, so a refresh takes about
+  as long as the slowest single request. Live poll tallies are read with one
+  `getMultipleAccounts` call for all vote addresses instead of one request per choice.
+  Dead RPC endpoints are skipped after a 3 s connect timeout instead of 8 s.
+- **No more UI freezes on refresh.** Previously every refresh (also the automatic one every
+  90 s) rebuilt all seven tabs and froze the window for a few seconds. Now only tabs whose
+  data actually changed are rebuilt, the visible tab first, the rest when the window is idle;
+  long lists (LEEKS, ANNOUNCEMENTS) are built in small slices.
+
+### Fixed
+- **Scrolling getting slower the longer the app runs.** Each refresh created new scrollable
+  frames, and each one registered global mouse-wheel handlers that were never removed. The
+  scrollable frames are now created once and reused.
+
 ## [20261121] - 2026-11-21
 
 ### Fixed

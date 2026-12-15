@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,6 @@ from cyberleek import (
     RpcClient,
     fetch_all,
     format_amount,
-    poll_tally,
     vote_address,
 )
 
@@ -51,7 +51,9 @@ FONT_LARGE = ("Courier New", 26, "bold")
 
 AUTO_REFRESH_MS = 90_000
 
-APP_VERSION = "20261011"
+TAB_NAMES = ("MARKET", "TOKEN", "TRADE", "LEEKS", "POLL", "ANNOUNCEMENTS", "ABOUT")
+
+APP_VERSION = "20261215"
 GITHUB_URL = "https://github.com/Exaxors/cyberleek-viewer"
 
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "icon.ico"
@@ -106,6 +108,12 @@ class App(ctk.CTk):
         self._closing = False
         self._q: "queue.Queue[object]" = queue.Queue()
         self._countdowns: list[tuple[ctk.CTkLabel, int]] = []
+        # Per tab: the scrollable frame (created once), the current content frame, and a
+        # signature of the data it was rendered from (to skip unchanged tabs on refresh).
+        self._wraps: dict[str, ctk.CTkScrollableFrame] = {}
+        self._bodies: dict[str, ctk.CTkFrame] = {}
+        self._sigs: dict[str, str] = {}
+        self._render_gen = 0
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_ui()
@@ -144,12 +152,28 @@ class App(ctk.CTk):
         self.status = ctk.CTkLabel(self, text="connecting...", font=FONT_TINY, text_color=C["green"], anchor="w")
         self.status.pack(fill="x", padx=18)
 
-        self.tabs = ctk.CTkTabview(self, fg_color=C["bg"])
+        self.tabs = ctk.CTkTabview(self, fg_color=C["bg"], command=self._on_tab_change)
         self.tabs.pack(fill="both", expand=True, padx=16, pady=6)
-        for name in ("MARKET", "TOKEN", "TRADE", "LEEKS", "POLL", "ANNOUNCEMENTS", "ABOUT"):
+        for name in TAB_NAMES:
             frame = self.tabs.add(name)
             frame.configure(fg_color=C["bg"])
-        
+            # Created once and reused: every CTkScrollableFrame adds global mouse-wheel
+            # bindings that are never removed, so re-creating them on each refresh made
+            # scrolling slower and slower over time.
+            wrap = ctk.CTkScrollableFrame(frame, fg_color=C["bg"])
+            wrap.pack(fill="both", expand=True)
+            self._wraps[name] = wrap
+
+        self._renderers = {
+            "MARKET": (self._render_market, lambda d: d.get("market")),
+            "TOKEN": (self._render_token, lambda d: d.get("mint_info")),
+            "TRADE": (self._render_trade, lambda d: (d.get("config") or {}).get("swap_links")),
+            "LEEKS": (self._render_leeks, lambda d: d.get("content")),
+            "POLL": (self._render_poll, self._poll_signature),
+            "ANNOUNCEMENTS": (self._render_announcements, lambda d: d.get("announcements")),
+            "ABOUT": (self._render_about, lambda d: d.get("config")),
+        }
+
         self.statusbar = ctk.CTkLabel(self, text="", font=FONT_TINY, text_color=C["dark"], anchor="w")
         self.statusbar.pack(fill="x", padx=18, pady=(0, 10))
 
@@ -165,14 +189,7 @@ class App(ctk.CTk):
 
     def _worker(self):
         try:
-            result = fetch_all(self.rpc)
-            tallies = []
-            for poll in result["polls"]:
-                try:
-                    tallies.append(poll_tally(self.rpc, poll))
-                except Exception:
-                    tallies.append(([0] * len(poll["choices"]), 0))
-            result["tallies"] = tallies
+            result = fetch_all(self.rpc)  # parallel requests, tallies included
         except Exception as exc:  # noqa: BLE001
             result = exc
         self._q.put(result)
@@ -198,13 +215,11 @@ class App(ctk.CTk):
         if not getattr(self, "_tab_initialized", False):
             self.tabs.set("ANNOUNCEMENTS")
             self._tab_initialized = True
-        self._render_market()
-        self._render_token()
-        self._render_trade()
-        self._render_leeks()
-        self._render_poll()
-        self._render_announcements()
-        self._render_about()
+        # Only the visible tab is rendered right away; the others follow one by one when
+        # the UI is idle (or immediately when selected). Unchanged tabs are skipped.
+        self._render_tab(self.tabs.get())
+        self._render_gen += 1
+        self.after(30, self._render_pending, self._render_gen)
         n_content = len(result["content"])
         n_polls = len(result["polls"])
         n_ann = len(result.get("announcements", []))
@@ -213,6 +228,62 @@ class App(ctk.CTk):
             text=f"RPC: {result['rpc']}  |  config: {short(result['config']['authority'])}  |  "
             f"mcap {mcap}  |  {n_content} leeks  |  {n_polls} poll(s)  |  {n_ann} announcement(s)  |  updated {fmt_ts(int(datetime.now(timezone.utc).timestamp()))}"
         )
+
+    def _poll_signature(self, d):
+        now = int(datetime.now(timezone.utc).timestamp())
+        return [
+            (p, p["ends_at"] <= now) for p in d.get("polls") or []
+        ], d.get("tallies")
+
+    def _render_tab(self, name: str) -> None:
+        if self.data is None or self._closing:
+            return
+        render, key = self._renderers[name]
+        sig = repr(key(self.data))
+        if self._sigs.get(name) == sig:
+            return
+        old = self._bodies.get(name)
+        if old is not None:
+            old.destroy()
+        # Build the new content into an unmapped frame and show it in one step, so the
+        # layout is computed once instead of after every single widget.
+        body = ctk.CTkFrame(self._wraps[name], fg_color="transparent", corner_radius=0, border_width=0)
+        self._bodies[name] = body
+        steps = render(body)
+        self._sigs[name] = sig
+        if steps is not None:
+            # long lists are built in short slices so the window never freezes
+            self._run_steps(name, body, steps, show=True)
+        else:
+            body.pack(fill="both", expand=True)
+
+    def _run_steps(self, name: str, body, steps, show: bool = False) -> None:
+        if self._closing or self._bodies.get(name) is not body:
+            return  # tab was re-rendered or window closed meanwhile
+        deadline = time.perf_counter() + 0.04
+        done = False
+        try:
+            while time.perf_counter() < deadline:
+                next(steps)
+        except StopIteration:
+            done = True
+        if show:
+            body.pack(fill="both", expand=True)
+        if not done:
+            self.after(1, self._run_steps, name, body, steps)
+
+    def _render_pending(self, gen: int) -> None:
+        if gen != self._render_gen or self._closing:
+            return  # a newer refresh has started its own chain
+        for name in TAB_NAMES:
+            render, key = self._renderers[name]
+            if self._sigs.get(name) != repr(key(self.data)):
+                self._render_tab(name)
+                self.after(30, self._render_pending, gen)  # yield to the event loop
+                return
+
+    def _on_tab_change(self) -> None:
+        self._render_tab(self.tabs.get())
 
     def _auto_refresh(self):
         if not self._closing:
@@ -243,10 +314,6 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------ helpers
 
-    def _clear(self, frame):
-        for child in frame.winfo_children():
-            child.destroy()
-
     def _copy(self, text: str):
         self.clipboard_clear()
         self.clipboard_append(text)
@@ -258,11 +325,7 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------ tabs
 
-    def _render_market(self):
-        tab = self.tabs.tab("MARKET")
-        self._clear(tab)
-        wrap = ctk.CTkScrollableFrame(tab, fg_color=C["bg"])
-        wrap.pack(fill="both", expand=True)
+    def _render_market(self, wrap):
 
         ctk.CTkLabel(wrap, text="◈ MARKET (DexScreener, off-chain)", font=FONT_BOLD, text_color=C["green"]).pack(anchor="w", pady=(8, 4))
         market = self.data.get("market")
@@ -312,11 +375,7 @@ class App(ctk.CTk):
                 command=lambda u=url: self._open(u),
             ).pack(anchor="w", pady=(2, 10))
 
-    def _render_token(self):
-        tab = self.tabs.tab("TOKEN")
-        self._clear(tab)
-        wrap = ctk.CTkScrollableFrame(tab, fg_color=C["bg"])
-        wrap.pack(fill="both", expand=True)
+    def _render_token(self, wrap):
 
         ctk.CTkLabel(wrap, text="◈ CONTRACT ADDRESS", font=FONT_BOLD, text_color=C["green"]).pack(anchor="w", pady=(8, 4))
         ca_row = ctk.CTkFrame(wrap, fg_color=C["card"], border_width=1, border_color=C["border"])
@@ -348,11 +407,7 @@ class App(ctk.CTk):
             font=FONT_SM, text_color=C["text"], justify="left",
         ).pack(anchor="w", padx=12, pady=10)
 
-    def _render_trade(self):
-        tab = self.tabs.tab("TRADE")
-        self._clear(tab)
-        wrap = ctk.CTkScrollableFrame(tab, fg_color=C["bg"])
-        wrap.pack(fill="both", expand=True)
+    def _render_trade(self, wrap):
 
         swaps = [s for s in (self.data["config"] or {}).get("swap_links", []) if s.get("enabled")]
         if not swaps:
@@ -366,16 +421,13 @@ class App(ctk.CTk):
             ctk.CTkLabel(row, text=url, font=FONT_TINY, text_color=C["dim"], anchor="w").pack(side="left", padx=8, pady=12)
             ctk.CTkButton(row, text="OPEN", width=80, font=FONT_TINY, fg_color=C["neon"], hover_color=C["border"], text_color="#00050d", command=lambda u=url: self._open(u)).pack(side="right", padx=10)
 
-    def _render_leeks(self):
-        tab = self.tabs.tab("LEEKS")
-        self._clear(tab)
-        wrap = ctk.CTkScrollableFrame(tab, fg_color=C["bg"])
-        wrap.pack(fill="both", expand=True)
+    def _render_leeks(self, wrap):
 
         posts = self.data["content"]
         if not posts:
             ctk.CTkLabel(wrap, text="no content accounts on-chain", font=FONT, text_color=C["dim"]).pack(anchor="w", pady=8)
             return
+        yield  # generator: rendered in slices by _run_steps
 
         for post in posts:
             card = ctk.CTkFrame(wrap, fg_color=C["card"], border_width=1, border_color=C["border"])
@@ -396,6 +448,7 @@ class App(ctk.CTk):
                 wraplength=820,
                 justify="left",
             ).pack(anchor="w", padx=12, pady=(0, 6))
+            yield
             for item in post["items"]:
                 url = item["url"]
                 ok = safe_url(url)
@@ -427,12 +480,9 @@ class App(ctk.CTk):
                 ).pack(side="left", padx=8, pady=6)
                 shown = url if len(url) <= 56 else url[:55] + "…"
                 ctk.CTkLabel(row, text=shown, font=FONT_TINY, text_color=C["dim"], anchor="w").pack(side="left", padx=8, pady=6)
+                yield
 
-    def _render_poll(self):
-        tab = self.tabs.tab("POLL")
-        self._clear(tab)
-        wrap = ctk.CTkScrollableFrame(tab, fg_color=C["bg"])
-        wrap.pack(fill="both", expand=True)
+    def _render_poll(self, wrap):
 
         self._countdowns = []
         polls = self.data["polls"]
@@ -496,16 +546,13 @@ class App(ctk.CTk):
             font=FONT_TINY, text_color=C["dim"], wraplength=840, justify="left",
         ).pack(anchor="w", padx=12, pady=(6, 10))
 
-    def _render_announcements(self):
-        tab = self.tabs.tab("ANNOUNCEMENTS")
-        self._clear(tab)
-        wrap = ctk.CTkScrollableFrame(tab, fg_color=C["bg"])
-        wrap.pack(fill="both", expand=True)
+    def _render_announcements(self, wrap):
 
         items = self.data.get("announcements", [])
         if not items:
             ctk.CTkLabel(wrap, text="no announcement accounts on-chain", font=FONT, text_color=C["dim"]).pack(anchor="w", pady=8)
             return
+        yield  # generator: rendered in slices by _run_steps
 
         for ann in items:
             card = ctk.CTkFrame(wrap, fg_color=C["card"], border_width=1, border_color=C["border"])
@@ -529,12 +576,9 @@ class App(ctk.CTk):
                 border_width=1, border_color=C["border"],
                 command=lambda a=ann: self._copy(f"{a['title']}\n\n{a['body']}"),
             ).pack(anchor="e", padx=12, pady=(0, 10))
+            yield
 
-    def _render_about(self):
-        tab = self.tabs.tab("ABOUT")
-        self._clear(tab)
-        wrap = ctk.CTkScrollableFrame(tab, fg_color=C["bg"])
-        wrap.pack(fill="both", expand=True)
+    def _render_about(self, wrap):
 
         ctk.CTkLabel(wrap, text="CYBERLEEKVIEWER", font=("Courier New", 22, "bold"), text_color=C["neon"]).pack(anchor="w", pady=(8, 2))
         ctk.CTkLabel(wrap, text=f"v{APP_VERSION}  ·  by ZeroHackz, n0ne, Exaxors", font=FONT_SM, text_color=C["dim"]).pack(anchor="w")
